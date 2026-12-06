@@ -1,0 +1,7 @@
+-r requirements.txt
+# Testes
+pytest>=8.0
+# Scripts de importação/manutenção em scripts/ e tools/
+pandas>=2.0
+psutil>=5.9
+requests>=2.31

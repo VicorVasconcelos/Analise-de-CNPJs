@@ -1,74 +1,65 @@
 # Python
 __pycache__/
 *.py[cod]
-*$py.class
-*.so
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
 *.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
-# Database files
-*.db
-*.db-journal
-
-# Logs
-*.log
-
-# Environment
+# Ambientes e segredos
 .env
-.venv
-env/
+.env.*
+!.env.example
+.venv/
 venv/
-ENV/
-env.bak/
-venv.bak/
+env/
+.trello_credentials.json
 
-# IDE
+# Bancos de dados e artefatos pesados (nunca versionar)
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+data/exports/
+
+# Dados e estado locais gerados em tempo de execução
+data/import_progress.json
+data/*_check*
+data/response*.json
+data/last_filters_response.json
+data/municipio*_test.json
+data/test_*.json
+cnpj_exportacao_*.csv
+
+# Logs e temporários
+logs/
+*.log
+*.err
+server.out
+temp_*
+*.tmp
+*.bak
+*.bak_*
+*.backup
+*.old
+archive/
+
+# Ferramentas de agentes/IDE locais (não fazem parte do projeto)
+ECC/
+.github/
 .vscode/
 .idea/
 *.swp
-*.swo
 
-# OS
+# SO
 .DS_Store
 Thumbs.db
 
-# Backup files
-*_backup.*
-*.bak
-
-# CSV exports (keep only the main consolidated file)
-cnpj_exportacao_*.csv
-
-# Local Trello credentials (do not commit)
-.trello_credentials.json
-
-# Project-specific artifacts to ignore
-archive/
-server.err
-server.out
-last_filters_response.json
-*.bak
-*.backup
-*.tmp
-*.old
-*.csv
-*.json
-
-# Node/npm artifacts (if any future use)
+# Node
 node_modules/
 npm-debug.log

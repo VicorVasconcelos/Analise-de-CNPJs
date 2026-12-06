@@ -1,6 +1,5 @@
 import sqlite3
-import os
-from pathlib import Path
+import threading
 
 class CNPJDatabase:
     """
@@ -10,12 +9,26 @@ class CNPJDatabase:
 
     def __init__(self, db_path="data/cnpj_database.db"):
         self.db_path = db_path
-        self.connection = None
+        self._local = threading.local()
+
+    @property
+    def connection(self):
+        # Uma conexão por thread: compartilhar uma única conexão entre requisições simultâneas
+        # trava o servidor (deadlock entre o mutex do SQLite e o GIL no progress handler).
+        return getattr(self._local, 'connection', None)
+
+    @connection.setter
+    def connection(self, value):
+        self._local.connection = value
 
     def connect(self):
-        """Conecta ao banco de dados SQLite"""
+        """Conecta ao banco de dados SQLite (conexão da thread atual)"""
         try:
-            # Conectar com timeout e permitir uso de objetos em múltiplas threads
+            if self.connection is not None:
+                try:
+                    self.connection.close()
+                except Exception:
+                    pass
             self.connection = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
             # Performance pragmas: journaling WAL, menor sync e cache em memória
             try:
@@ -35,11 +48,13 @@ class CNPJDatabase:
             print(f"ERRO - Erro ao conectar: {e}")
             return False
 
-    def disconnect(self):
-        """Desconecta do banco de dados"""
+    def disconnect(self, quiet=False):
+        """Desconecta do banco de dados (conexão da thread atual)"""
         if self.connection:
             self.connection.close()
-            print("Desconectado do banco")
+            self.connection = None
+            if not quiet:
+                print("Desconectado do banco")
 
     def create_tables(self):
         """Cria todas as tabelas necessárias do sistema CNPJ"""
@@ -225,7 +240,7 @@ class CNPJDatabase:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_simples_opcao_mei ON simples(opcao_mei)")
 
             self.connection.commit()
-            print(f"\n✅ SUCESSO! Banco de dados criado com 10 tabelas e 12 índices")
+            print("\n✅ SUCESSO! Banco de dados criado com 10 tabelas e 12 índices")
             return True
         except Exception as e:
             print(f"❌ Erro ao criar tabelas: {e}")

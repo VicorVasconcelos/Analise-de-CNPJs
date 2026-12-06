@@ -1,4 +1,2 @@
-flask
-flask-cors
-pandas
-requests
+flask>=3.0
+flask-cors>=4.0

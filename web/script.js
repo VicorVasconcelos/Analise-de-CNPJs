@@ -7,6 +7,8 @@ let currentFilters = {};
 let totalResults = 0;
 let resultsPerPage = 50;
 let useFetchAll = false;
+let cnaeOptions = [];
+const selectedCnaes = new Map();
 
 // Estratégia de pré-carregamento paginado
 const PREFETCH_INITIAL_PAGES = 3;
@@ -173,17 +175,11 @@ async function loadFilters() {
             });
         }
 
-        // Carregar CNAEs
-        const cnaeSelect = document.getElementById('cnae');
-        if (cnaeSelect) {
-            cnaeSelect.innerHTML = '<option value="">Todos os CNAEs</option>';
-            data.cnaes.forEach(cnae => {
-                const option = document.createElement('option');
-                option.value = cnae.value;
-                option.textContent = cnae.label;
-                cnaeSelect.appendChild(option);
-            });
-        }
+        // Preparar CNAEs para o seletor com busca e chips
+        cnaeOptions = (data.cnaes || []).map(cnae => ({
+            value: cnae.value,
+            label: cnae.label
+        })).filter(cnae => cnae.value);
 
         // Carregar Naturezas Jurídicas
         // Carregar Naturezas Jurídicas (vários formatos: data.naturezas OR data.naturezas_juridicas)
@@ -264,6 +260,133 @@ function setupEventListeners() {
     filtersForm.addEventListener('submit', handleSearch);
     clearFiltersBtn.addEventListener('click', clearFilters);
     exportBtn.addEventListener('click', handleExport);
+
+    const ufSelect = document.getElementById('uf');
+    if (ufSelect) {
+        ufSelect.addEventListener('change', () => loadMunicipios(ufSelect.value));
+    }
+
+    const cnaeSearch = document.getElementById('cnaeSearch');
+    if (cnaeSearch) {
+        cnaeSearch.addEventListener('input', () => renderCnaeSuggestions(cnaeSearch.value));
+        cnaeSearch.addEventListener('focus', () => renderCnaeSuggestions(cnaeSearch.value));
+    }
+
+    document.addEventListener('click', event => {
+        if (!event.target.closest('.cnae-picker')) {
+            const suggestions = document.getElementById('cnaeSuggestions');
+            if (suggestions) suggestions.hidden = true;
+        }
+    });
+}
+
+async function loadMunicipios(uf) {
+    const municipioSelect = document.getElementById('municipio');
+    if (!municipioSelect) return;
+
+    municipioSelect.innerHTML = '<option value="">Todas as cidades</option>';
+    municipioSelect.disabled = true;
+
+    if (!uf) {
+        municipioSelect.innerHTML = '<option value="">Selecione primeiro uma UF</option>';
+        return;
+    }
+
+    municipioSelect.innerHTML = '<option value="">Carregando cidades...</option>';
+    try {
+        const response = await fetch(`${API_BASE_URL}/municipios?uf=${encodeURIComponent(uf)}`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const municipios = await response.json();
+        municipioSelect.innerHTML = '<option value="">Todas as cidades</option>';
+        municipios.forEach(municipio => {
+            const option = document.createElement('option');
+            option.value = municipio.value;
+            option.textContent = municipio.label;
+            municipioSelect.appendChild(option);
+        });
+        municipioSelect.disabled = false;
+    } catch (error) {
+        console.error('Erro ao carregar municípios:', error);
+        municipioSelect.innerHTML = '<option value="">Não foi possível carregar</option>';
+        municipioSelect.disabled = true;
+    }
+}
+
+function renderCnaeSuggestions(query) {
+    const suggestions = document.getElementById('cnaeSuggestions');
+    if (!suggestions) return;
+
+    const termo = (query || '').trim().toUpperCase();
+    const matches = termo
+        ? cnaeOptions.filter(cnae => cnae.value.includes(termo) || cnae.label.toUpperCase().includes(termo)).slice(0, 30)
+        : cnaeOptions.slice(0, 20);
+
+    suggestions.innerHTML = '';
+    if (!matches.length) {
+        suggestions.innerHTML = '<div class="cnae-empty">Nenhum CNAE encontrado</div>';
+    } else {
+        matches.forEach(cnae => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'cnae-option';
+            button.textContent = cnae.label;
+            button.disabled = selectedCnaes.has(cnae.value);
+            button.addEventListener('click', () => addCnae(cnae));
+            suggestions.appendChild(button);
+        });
+    }
+    suggestions.hidden = false;
+}
+
+function addCnae(cnae) {
+    if (selectedCnaes.has(cnae.value)) return;
+    selectedCnaes.set(cnae.value, cnae.label);
+    syncCnaeSelection();
+
+    const search = document.getElementById('cnaeSearch');
+    if (search) {
+        search.value = '';
+        search.focus();
+        renderCnaeSuggestions('');
+    }
+}
+
+function removeCnae(value) {
+    selectedCnaes.delete(value);
+    syncCnaeSelection();
+}
+
+function syncCnaeSelection() {
+    const chips = document.getElementById('cnaeSelected');
+    const hiddenSelect = document.getElementById('cnae');
+    if (!chips || !hiddenSelect) return;
+
+    chips.innerHTML = '';
+    hiddenSelect.innerHTML = '';
+
+    selectedCnaes.forEach((label, value) => {
+        const chip = document.createElement('span');
+        chip.className = 'cnae-chip';
+
+        const text = document.createElement('span');
+        text.textContent = label;
+
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'cnae-chip-remove';
+        remove.setAttribute('aria-label', `Remover ${label}`);
+        remove.textContent = 'x';
+        remove.addEventListener('click', () => removeCnae(value));
+
+        chip.append(text, remove);
+        chips.appendChild(chip);
+
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        option.selected = true;
+        hiddenSelect.appendChild(option);
+    });
 }
 
 // Manipular busca
@@ -289,9 +412,16 @@ async function handleSearch(event) {
             currentFilters.uf = formData.get('uf');
         }
 
-        // CNAE
-        if (formData.get('cnae')) {
-            currentFilters.cnae = formData.get('cnae');
+        // Município/Cidade
+        if (formData.get('municipio')) {
+            currentFilters.municipio = formData.get('municipio');
+        }
+
+        // CNAEs selecionados pelos chips
+        if (cnaeSelected.size === 1) {
+            currentFilters.cnae = Array.from(cnaeSelected.keys())[0];
+        } else if (cnaeSelected.size > 1) {
+            currentFilters.cnae = Array.from(cnaeSelected.keys());
         }
 
         // Natureza Jurídica
@@ -561,8 +691,6 @@ async function goToPage(page) {
 async function handleExport() {
     try {
         const EXPORT_LIMIT = 100000;
-        const EXPORT_TIMEOUT_MS = 420000;
-        const IDS_TIMEOUT_MS = 120000;
 
         // Cancela prefetch/queries em curso para priorizar o export no backend.
         currentSearchToken++;
@@ -587,71 +715,36 @@ async function handleExport() {
             }
         }
 
-        showLoading('Preparando exportação (resolvendo IDs)...');
+        showLoading('Iniciando exportação...');
 
-        // 1) Resolve o conjunto de cnpj_basicos de forma leve para evitar query pesada no /export.
-        const idsController = new AbortController();
-        const idsTimeoutId = setTimeout(() => idsController.abort(), IDS_TIMEOUT_MS);
-        const idsResponse = await fetch(`${API_BASE_URL}/query`, {
+        // O backend gera o CSV em segundo plano; aqui apenas acompanhamos o progresso.
+        const startResponse = await fetch(`${API_BASE_URL}/export-async`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
             },
-            body: JSON.stringify({
-                ...currentFilters,
-                fetch_all: true,
-                ids_only: true,
-            }),
-            signal: idsController.signal
+            body: JSON.stringify(currentFilters),
         });
-        clearTimeout(idsTimeoutId);
 
-        if (!idsResponse.ok) {
-            let idsErr = '';
-            try {
-                const p = await idsResponse.json();
-                idsErr = p?.message || p?.error || '';
-            } catch (_) {
-                idsErr = '';
-            }
-            throw new Error(`Falha ao preparar IDs para exportação (${idsResponse.status})${idsErr ? `: ${idsErr}` : ''}`);
-        }
-
-        const idsData = await idsResponse.json();
-        const cnpjBasicos = Array.isArray(idsData?.cnpj_basicos) ? idsData.cnpj_basicos : [];
-        if (!cnpjBasicos.length) {
-            throw new Error('Nenhum CNPJ básico encontrado para exportação com os filtros atuais.');
-        }
-
-        showLoading('Gerando arquivo CSV...');
-
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), EXPORT_TIMEOUT_MS);
-
-        const response = await fetch(`${API_BASE_URL}/export`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({ cnpj_basicos: cnpjBasicos }),
-            signal: controller.signal
-        });
-        clearTimeout(timeoutId);
-
-        if (!response.ok) {
+        if (!startResponse.ok) {
             let backendMessage = '';
             try {
-                const errorPayload = await response.json();
+                const errorPayload = await startResponse.json();
                 backendMessage = errorPayload?.message || errorPayload?.error || '';
             } catch (_) {
                 backendMessage = '';
             }
-            throw new Error(`Erro na exportação (${response.status})${backendMessage ? `: ${backendMessage}` : ''}`);
+            throw new Error(`Erro na exportação (${startResponse.status})${backendMessage ? `: ${backendMessage}` : ''}`);
         }
 
-        const data = await response.json();
+        const { job_id: jobId } = await startResponse.json();
+        const data = await waitForExport(jobId);
 
-        if (data.success && data.filename) {
+        if (data.status === 'done' && !data.total_registros) {
+            throw new Error('Nenhum registro encontrado para exportação com os filtros atuais.');
+        }
+
+        if (data.status === 'done' && data.filename) {
             // Download do arquivo
             const downloadUrl = `${API_BASE_URL}/download/${data.filename}`;
             const link = document.createElement('a');
@@ -671,13 +764,53 @@ async function handleExport() {
 
     } catch (error) {
         console.error('Erro na exportação:', error);
-        if (error.name === 'AbortError') {
-            showError('A exportação excedeu o tempo limite de 420s. Tente aplicar mais filtros.');
-        } else {
-            showError(error.message || 'Erro ao exportar dados');
-        }
+        showError(error.message || 'Erro ao exportar dados');
     } finally {
         hideLoading();
+    }
+}
+
+// Acompanha o job de exportação até concluir, atualizando a mensagem de progresso.
+async function waitForExport(jobId) {
+    const POLL_INTERVAL_MS = 1500;
+    const MAX_CONSECUTIVE_FAILURES = 5;
+    const startedAt = Date.now();
+    let failures = 0;
+
+    while (true) {
+        await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+
+        let response;
+        try {
+            response = await fetch(`${API_BASE_URL}/export-status/${jobId}`);
+        } catch (_) {
+            if (++failures >= MAX_CONSECUTIVE_FAILURES) {
+                throw new Error('Conexão com o servidor perdida durante a exportação.');
+            }
+            continue;
+        }
+
+        if (response.status === 404) {
+            throw new Error('Exportação não encontrada no servidor (ele pode ter sido reiniciado).');
+        }
+        if (!response.ok) {
+            if (++failures >= MAX_CONSECUTIVE_FAILURES) {
+                throw new Error(`Falha ao consultar o progresso da exportação (${response.status}).`);
+            }
+            continue;
+        }
+        failures = 0;
+
+        const status = await response.json();
+        if (status.status === 'error') {
+            throw new Error(status.message || 'Erro ao gerar arquivo de exportação');
+        }
+        if (status.status === 'done') {
+            return status;
+        }
+
+        const elapsedSeconds = Math.round((Date.now() - startedAt) / 1000);
+        showLoading(`${status.message || 'Processando...'} (${elapsedSeconds}s)`);
     }
 }
 
@@ -685,7 +818,12 @@ async function handleExport() {
 function clearFilters() {
     filtersForm.reset();
     document.getElementById('uf').selectedIndex = -1;
-    document.getElementById('cnae').selectedIndex = -1;
+    document.getElementById('municipio').innerHTML = '<option value="">Selecione primeiro uma UF</option>';
+    document.getElementById('municipio').disabled = true;
+    selectedCnaes.clear();
+    syncCnaeSelection();
+    document.getElementById('cnaeSearch').value = '';
+    document.getElementById('cnaeSuggestions').hidden = true;
     document.getElementById('situacao_cadastral').selectedIndex = -1;
     currentFilters = {};
     hideResultsSection();

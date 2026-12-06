@@ -54,14 +54,28 @@
                     </div>
 
                     <div class="filter-group">
-                        <label for="cnae">
+                        <label for="municipio">
+                            <i class="fas fa-city"></i>
+                            Cidade
+                        </label>
+                        <select id="municipio" name="municipio" disabled>
+                            <option value="">Selecione primeiro uma UF</option>
+                        </select>
+                    </div>
+
+                    <div class="filter-group cnae-filter">
+                        <label for="cnaeSearch">
                             <i class="fas fa-industry"></i>
                             CNAE Principal
                         </label>
-                        <select id="cnae" name="cnae">
-                            <option value="">Todos os CNAEs</option>
-                            <!-- Opções carregadas via JavaScript -->
-                        </select>
+                        <div class="cnae-picker">
+                            <input type="search" id="cnaeSearch" placeholder="Digite código ou atividade" autocomplete="off">
+                            <div id="cnaeSuggestions" class="cnae-suggestions" hidden></div>
+                            <div id="cnaeSelected" class="cnae-selected" aria-label="CNAEs selecionados"></div>
+                            <select id="cnae" name="cnae" multiple hidden aria-hidden="true">
+                                <!-- Opções sincronizadas por JavaScript -->
+                            </select>
+                        </div>
                     </div>
 
                     <div class="filter-group">

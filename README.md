@@ -1,158 +1,94 @@
 # Sistema de Análise de Dados do CNPJ
 
-Este repositório contém o backend (Flask), frontend (HTML/CSS/JS) e scripts auxiliares para importar, indexar e gerar agregados a partir dos dados do CNPJ.
+Backend Flask + frontend estático para consultar e exportar os dados abertos de CNPJ da Receita Federal, armazenados em SQLite.
 
-📌 Resumo rápido
 - Backend: Python 3.13, Flask, SQLite
-- Frontend: `index.html`, `script.js`, `styles.css` (Vanilla JS)
-- Scripts auxiliares: importadores, criação de índices e geração de `aggregates_*`
+- Frontend: HTML/CSS/JS puro (`web/`)
 
----
-
-## 🗂️ Estrutura do repositório (arquivos principais)
-
-Arquivos presentes na raiz do projeto (exemplo representativo):
+## Estrutura
 
 ```
-.gitattributes
-.gitignore
-analyze_and_bench.py
-analyze_and_bench_safe.py
-analyze_db.py
-app.py
-data/cnpj_database.db
-cnpj_exportacao_20251010_100841.csv
-create_aggregates.py
-create_indexes.sql
-create_indexes_temp.sql
-database.py
-importador_estabelecimentos_completo.py
-import_data.py
-import_estabelecimentos.py
-import_projeto_cnpj.py
-import_projeto_cnpj_v2.py
-index.html
-inspect_db.py
-last_filters_response.json
-README.md
-response.json
-server.log
-## Estrutura mínima relevante
-- `src/` - código fonte do backend (Flask)
-- `web/` - frontend (arquivos estáticos)
-- `data/cnpj_database.db` - arquivo SQLite com os dados (não comitar arquivos grandes)
-- `create_aggregates.py` - script que gera tabelas `aggregates_*` para acelerar consultas
-- `create_indexes.sql` / `create_indexes_temp.sql` - scripts SQL para criar índices importantes
+src/
+  app.py            rotas da API (/health, /stats, /filters, /municipios, /query, /export, /download)
+  filters.py        construção dos filtros SQL (compartilhada por /query e export)
+  export_service.py geração do CSV (seleção, sócios, escrita em streaming, jobs em segundo plano)
+  export_api.py     /export-async e /export-status/<job_id>
+  database.py       acesso ao SQLite (uma conexão por thread) e criação do esquema
+  cache.py          cache TTL em memória com execução única por chave
+web/                interface (index.html, script.js, styles.css)
+scripts/            importação, índices, agregados e manutenção do banco
+tools/              utilitários (validação de export, sincronização com o Trello)
+config/sql/         índices SQL
+tests/              testes (pytest)
+data/               banco SQLite e CSVs exportados (não versionados)
+logs/               server.err (não versionado)
+```
 
-
----
-
-- Recomenda-se criar um ambiente virtual (venv)
-
-## ▶️ Instalação (Windows - PowerShell)
+## Instalação (Windows / PowerShell)
 
 ```powershell
-cd "C:\Users\victor.vasconcelos\Documents\Dashboard"
 python -m venv .venv
 .venv\Scripts\Activate.ps1
-pip install --upgrade pip
-pip install flask flask-cors pandas requests
-
----
-
-## 📦 Preparação dos dados (resumo)
-
-1) Backup do DB (sempre antes de alterações):
-
-```powershell
-Copy-Item data/cnpj_database.db data/cnpj_database.db.backup_$(Get-Date -Format yyyyMMdd_HHmmss).db
+pip install -r requirements.txt          # só o necessário para rodar o servidor
+pip install -r requirements-dev.txt      # + pytest e dependências dos scripts
 ```
 
-2) Executar importadores (quando necessário):
+## Preparação dos dados
+
+O banco fica em `data/cnpj_database.db` (dezenas de GB; nunca versionar). Faça backup antes de alterações.
 
 ```powershell
-python import_projeto_cnpj.py
-python import_estabelecimentos.py
+python scripts\import_projeto_cnpj.py        # importa os dados
+python scripts\import_estabelecimentos.py
+sqlite3 data/cnpj_database.db ".read config/sql/create_indexes.sql"   # índices (uma vez)
+python scripts\create_aggregates.py          # tabelas aggregates_* usadas por /filters e /stats
 ```
 
-3) Criar índices (apenas uma vez ou após import):
+## Executar
 
 ```powershell
-sqlite3 data/cnpj_database.db ".read create_indexes.sql"
+python src\app.py
 ```
 
-4) Gerar aggregates para acelerar `/filters`:
+Abra http://localhost:5000. O servidor escuta apenas em `127.0.0.1`; para expor na rede defina `CNPJ_HOST=0.0.0.0` (a API não tem autenticação e serve dados cadastrais).
+
+## API
+
+| Rota | Descrição |
+|---|---|
+| `GET /health` | status do banco e total de estabelecimentos (usa `aggregates_meta`) |
+| `GET /stats`, `GET /filters`, `GET /municipios?uf=` | estatísticas e opções de filtros (cacheadas) |
+| `POST /query` | consulta paginada com filtros; o total de uma busca fica em cache por 10 min |
+| `POST /export-async` | inicia a exportação em segundo plano, retorna `job_id` |
+| `GET /export-status/<job_id>` | fase, progresso e resultado do job |
+| `POST /export` | exportação síncrona |
+| `GET /download/<arquivo>` | baixa um CSV gerado em `data/exports/` |
+
+## Exportação
+
+- O CSV é gravado em streaming em `data/exports/` e inclui só os estabelecimentos que casam com o filtro (limite padrão de 100.000 linhas).
+- A leitura de estabelecimentos, empresas, simples e sócios é pré-carregada em paralelo para reduzir a leitura aleatória em disco.
+- Variáveis de ambiente opcionais:
+
+| Variável | Padrão | Função |
+|---|---|---|
+| `CNPJ_EXPORT_MAX_ROWS` | 100000 | limite de linhas |
+| `CNPJ_EXPORT_JOB_TIMEOUT` | 3600 | timeout (s) do job assíncrono |
+| `CNPJ_EXPORT_SQL_TIMEOUT` | 600 | timeout (s) do `/export` síncrono |
+| `CNPJ_EXPORT_PREFETCH_THREADS` | 8 | threads de pré-carregamento (`0` desativa) |
+| `CNPJ_EXPORT_MAX_JOBS` | 2 | jobs simultâneos |
+| `CNPJ_EXPORT_DIR` | `data/exports` | pasta de saída |
+
+### Contrato do layout do CSV
+
+O layout (22 colunas, ordem e nomes dos cabeçalhos, separador `;`, UTF-8 com BOM) é um contrato de saída. Mudanças exigem definir uma nova versão do CSV e registrar aqui.
+
+## Testes
 
 ```powershell
-python create_aggregates.py
+python -m pytest tests -q
 ```
-5) (Opcional) executar `ANALYZE;` no sqlite3 para atualizar estatísticas do otimizador.
 
----
+## Contato
 
-## 🧭 Como rodar (desenvolvimento)
-
-```powershell
-python app.py
-
-Abra no navegador: http://localhost:5000
-- `/health` — checagem rápida
-- `/filters` — lista de filtros pré-computados (ufs, cnaes, naturezas, etc.)
-- `/query` — executa consulta com filtros e paginação
-
-
-- O backend foi otimizado com tabelas de agregados (`aggregates_*`) para acelerar `/filters` e `/stats`.
-
-
-## ⚠️ Observações importantes
-
-- O arquivo `data/cnpj_database.db` pode ser muito grande. Considere usar Git LFS ou manter o arquivo em armazenamento externo.
-- Exportações muito grandes podem demorar; o servidor gera CSVs em chunks, mas cargas grandes devem ser executadas como jobs de background para maior robustez.
-
----
-
-## 📌 Exportação canônica (referência)
-`c:\Users\victor.vasconcelos\Documents\Dashboard\cnpj_exportacao_20251016_173832.csv`
-
-A partir deste ponto vamos manter este layout como *contrato* de saída. Todas as alterações na aplicação (backend ou frontend) devem preservar esse formato de exportação.
-Diretivas imediatas:
-- Não alterar a ordem das colunas nem os nomes de cabeçalho usados no CSV de referência.
-Se quiser alterar o layout no futuro, o processo deve ser: definir nova versão do CSV, registrar mudança no README e atualizar o contrato de compatibilidade.
----
-
-## 🧰 Dicas de manutenção
-
-
----
-
-## 🛠️ VS Code - configurações recomendadas para este projeto
-
-
-- Define a análise do Python (Pylance) para modo `basic` e limita a análise a arquivos abertos.
-- Desativa recomendações de extensão e telemetria para reduzir o ruído.
-Essas alterações melhoram significativamente a responsividade em máquinas com I/O limitado ou quando há muitos artefatos grandes no repositório.
-
-## 🧪 Testes
-
----
-
-## � Expor uma interface rápida via Streamlit (para enviar ao seu amigo)
-
----
-## �📞 Contato
-
-- **Desenvolvedor principal:** Victor Vasconcelos — +55 61 98438-5187
-
----
-
-Atualizado em: 2025-10-10
-
----
-
-##  Repository cleanup (2025-10-15)
-
-Uma limpeza controlada de artefatos (exports, logs e relatórios) foi executada. Mantivemos apenas o backup mais recente em rchive/:
-
-- rchive/data/cnpj_database.db.bak_20251015_165130.db
-
-Se precisar restaurar qualquer relatório removido, recupere-o do histórico do Git.
+Victor Vasconcelos
