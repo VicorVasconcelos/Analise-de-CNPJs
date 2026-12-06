@@ -111,3 +111,34 @@ def test_query_fetch_all_requires_a_filter(small_db):
     client = create_app(db_path=small_db).test_client()
     res = client.post('/query', json={'fetch_all': True})
     assert res.status_code == 400
+
+
+def test_bairro_filter_only_applies_to_df():
+    from src.filters import build_where_and_params
+    assert build_where_and_params({'uf': 'DF', 'bairro': ' ASA SUL '}) == (
+        ['est.uf = ?', 'est.bairro = ?'], ['DF', 'ASA SUL'])
+    assert build_where_and_params({'uf': 'SP', 'bairro': 'Centro'}) == (['est.uf = ?'], ['SP'])
+
+
+def test_bairros_route_lists_only_df(small_db):
+    conn = sqlite3.connect(small_db)
+    conn.execute("INSERT INTO estabelecimentos VALUES ('90000001','0001','00','X','02','DF','1','4711302','1','ASA SUL')")
+    conn.commit()
+    conn.close()
+    client = create_app(db_path=small_db).test_client()
+    assert client.get('/bairros?uf=DF').get_json()['bairros'] == [{'value': 'ASA SUL', 'label': 'ASA SUL', 'uf': 'DF'}]
+    assert client.get('/bairros?uf=SP').get_json()['bairros'] == []
+
+
+def test_download_serves_then_removes_export_file(small_db, tmp_path, monkeypatch):
+    import src.app as app_module
+    monkeypatch.setattr(app_module, 'EXPORT_DIR', str(tmp_path))
+    name = 'cnpj_exportacao_20261206_120000.csv'
+    (tmp_path / name).write_bytes(b'a;b\n')
+    client = create_app(db_path=small_db).test_client()
+    res = client.get(f'/download/{name}')
+    assert res.status_code == 200 and res.data == b'a;b\n'
+    res.close()
+    assert not (tmp_path / name).exists()
+    assert client.get(f'/download/{name}').status_code == 404
+    assert client.get('/download/..%5Capp.py').status_code == 404

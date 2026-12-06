@@ -81,9 +81,10 @@ def build_where_and_params(filtros):
         """)
         params.extend([municipio, f"%{municipio}%"])
 
-    if filtros.get('bairro'):
-        where_clauses.append("UPPER(est.bairro) LIKE UPPER(?)")
-        params.append(f"%{filtros['bairro']}%")
+    # Regra de negócio: o filtro de bairro só vale para DF, com igualdade exata (valores vêm de /bairros).
+    if filtros.get('bairro') and str(filtros.get('uf') or '').strip().upper() == 'DF':
+        where_clauses.append("est.bairro = ?")
+        params.append(str(filtros['bairro']).strip())
 
     if filtros.get('matriz_filial'):
         where_clauses.append("est.identificador_matriz_filial = ?")

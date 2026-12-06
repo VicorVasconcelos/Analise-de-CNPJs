@@ -1,4 +1,4 @@
-from flask import Flask, request, jsonify, send_from_directory
+from flask import Flask, Response, request, jsonify
 from flask_cors import CORS
 import sqlite3
 import time
@@ -312,6 +312,35 @@ class CNPJApp:
                 connection.close()
                 return jsonify(municipios)
             except Exception as e:
+                return jsonify({"error": str(e)}), 500
+
+        @self.app.route('/bairros')
+        def get_bairros():
+            """Retorna os bairros de uma UF. Regra de negócio: bairro só está disponível para DF."""
+            uf = (request.args.get('uf') or '').strip().upper()
+            if uf != 'DF':
+                return jsonify({"uf": uf, "bairros": [], "timestamp": datetime.now().isoformat()})
+
+            def load_bairros():
+                connection = sqlite3.connect(self.db_path, timeout=30)
+                try:
+                    rows = connection.execute(
+                        """
+                        SELECT DISTINCT TRIM(bairro) FROM estabelecimentos
+                        WHERE uf = ? AND bairro IS NOT NULL AND TRIM(bairro) != ''
+                        ORDER BY 1 ASC
+                        """,
+                        (uf,),
+                    ).fetchall()
+                finally:
+                    connection.close()
+                return [{"value": nome, "label": nome, "uf": uf} for (nome,) in rows]
+
+            try:
+                bairros = self.cache.get_or_compute(('bairros', uf), load_bairros, 3600)
+                return jsonify({"uf": uf, "bairros": bairros, "timestamp": datetime.now().isoformat()})
+            except Exception as e:
+                self.app.logger.error("Exception in /bairros: %s", traceback.format_exc())
                 return jsonify({"error": str(e)}), 500
 
         @self.app.route('/filters')
@@ -680,7 +709,8 @@ class CNPJApp:
         def export_data():
             """Exporta dados filtrados em CSV (síncrono). Para exportações grandes, prefira /export-async."""
             try:
-                filtros = request.get_json(silent=True) or {}
+                payload = request.get_json(silent=True) or {}
+                filtros = payload['filtros'] if isinstance(payload.get('filtros'), dict) else payload
                 return jsonify(run_export(self.db_path, filtros))
             except ExportError as e:
                 body = {"error": e.code, "message": e.message}
@@ -693,10 +723,27 @@ class CNPJApp:
 
         @self.app.route('/download/<filename>')
         def download_file(filename):
-            """Download do arquivo CSV gerado (somente arquivos de exportação em data/exports)"""
-            if not is_valid_export_filename(filename) or not os.path.isfile(os.path.join(EXPORT_DIR, filename)):
+            """Entrega o CSV gerado e o remove do servidor ao fim do download (o arquivo final fica com o usuário)."""
+            target = os.path.join(EXPORT_DIR, filename)
+            if not is_valid_export_filename(filename) or not os.path.isfile(target):
                 return jsonify({"error": "File not found"}), 404
-            return send_from_directory(EXPORT_DIR, filename, as_attachment=True, download_name=filename, mimetype='text/csv')
+
+            def stream_and_remove():
+                # Streaming com finally: send_file não executa callbacks de fechamento (direct_passthrough).
+                try:
+                    with open(target, 'rb') as fh:
+                        while chunk := fh.read(1 << 16):
+                            yield chunk
+                finally:
+                    try:
+                        os.remove(target)
+                    except OSError:
+                        pass
+
+            return Response(stream_and_remove(), mimetype='text/csv', headers={
+                'Content-Disposition': f'attachment; filename="{filename}"',
+                'Content-Length': str(os.path.getsize(target)),
+            })
 
 def create_app(db_path="data/cnpj_database.db"):
     """Factory function para criar a aplicação Flask"""

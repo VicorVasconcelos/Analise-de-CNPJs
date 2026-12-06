@@ -8,13 +8,18 @@ majoritariamente aleatórias):
   * os dados de empresas/simples/socios são pré-carregados em paralelo para o cache
     do sistema operacional antes da consulta principal;
   * um único deadline cobre todas as etapas (seleção, sócios e escrita do CSV);
-  * o CSV é gravado em streaming em data/exports e só ganha o nome final ao terminar.
+  * o CSV é gravado em streaming e só ganha o nome final ao terminar;
+  * arquivos ficam em pasta temporária e são removidos após o download ou por TTL.
+
+Layout do CSV: contrato canônico de 21 colunas (ver HEADERS). Ordenação: empresas ativas primeiro,
+depois com telefone, depois com e-mail, depois razão social e CNPJ.
 """
 import csv
 import logging
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 import traceback
@@ -30,20 +35,21 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPORT_DIR = os.environ.get('CNPJ_EXPORT_DIR') or str(REPO_ROOT / 'data' / 'exports')
+EXPORT_DIR = os.environ.get('CNPJ_EXPORT_DIR') or os.path.join(tempfile.gettempdir(), 'cnpj_exports')
 EXPORT_MAX_ROWS = int(os.environ.get('CNPJ_EXPORT_MAX_ROWS', '100000'))
+EXPORT_FILE_TTL_SECONDS = int(os.environ.get('CNPJ_EXPORT_FILE_TTL_SECONDS', '7200'))
 CSV_CHUNK_SIZE = 10000
 PREFETCH_CHUNK_SIZE = 500
 PREFETCH_MIN_KEYS = 1000
 ESTAB_SLICE_ROWIDS = 1_000_000
 FILENAME_RE = re.compile(r'^cnpj_exportacao_\d{8}_\d{6}(_\d+)?\.csv$')
+PHONE_VIEW = 'vw_estabelecimentos_telefones'
 
 HEADERS = [
     'CNPJ', 'RAZAO_SOCIAL', 'NOME_FANTASIA', 'SITUACAO_EMPRESA', 'DATA_SITUACAO',
-    'ENDERECO_COMPLETO', 'CEP', 'UF', 'NOME_MUNICIPIO', 'TELEFONE_FORMATADO',
-    'EMAIL', 'DESCRICAO_CNAE', 'DESCRICAO_NATUREZA', 'BAIRRO', 'PORTE',
-    'CAPITAL_SOCIAL', 'OPCAO_SIMPLES', 'OPCAO_MEI', 'MATRIZ_FILIAL',
+    'ENDERECO_COMPLETO', 'CEP', 'UF', 'NOME_MUNICIPIO', 'TELEFONE', 'TELEFONE 2',
+    'EMAIL', 'DESCRICAO_CNAE', 'BAIRRO', 'PORTE',
+    'CAPITAL_SOCIAL', 'MEI', 'MATRIZ_FILIAL',
     'NOME_SOCIO', 'QUALIFICACAO_SOCIO', 'CPF_SOCIO',
 ]
 
@@ -103,19 +109,9 @@ _EXPORT_SQL = """
         END AS cep,
         est.uf,
         COALESCE(m.nome_municipio, '') AS nome_municipio,
-        CASE
-            WHEN est.ddd_1 IS NOT NULL AND est.telefone_1 IS NOT NULL THEN
-                '(' || est.ddd_1 || ') ' ||
-                CASE
-                    WHEN LENGTH(est.telefone_1) = 9 THEN SUBSTR(est.telefone_1, 1, 5) || '-' || SUBSTR(est.telefone_1, 6, 4)
-                    WHEN LENGTH(est.telefone_1) = 8 THEN SUBSTR(est.telefone_1, 1, 4) || '-' || SUBSTR(est.telefone_1, 5, 4)
-                    ELSE est.telefone_1
-                END
-            ELSE ''
-        END AS telefone_formatado,
+        {telefone_cols},
         COALESCE(est.correio_eletronico, '') AS email,
         COALESCE(c.descricao_cnae, '') AS descricao_cnae,
-        COALESCE(nat.descricao_natureza, '') AS descricao_natureza,
         COALESCE(est.bairro, '') AS bairro,
         CASE WHEN s.opcao_mei = 'S' THEN 'Microempreendedor Individual (MEI)'
              WHEN e.porte = '01' THEN 'Microempresa (ME)'
@@ -127,12 +123,7 @@ _EXPORT_SQL = """
                 'R$ ' || REPLACE(printf('%.2f', CAST(REPLACE(e.capital_social, ',', '.') AS REAL)), '.', ',')
             ELSE 'Não Informado'
         END AS capital_social,
-        CASE WHEN s.opcao_simples = 'S' THEN 'Sim'
-             WHEN s.opcao_simples = 'N' THEN 'Não'
-             ELSE 'N/A' END AS opcao_simples,
-        CASE WHEN s.opcao_mei = 'S' THEN 'Sim'
-             WHEN s.opcao_mei = 'N' THEN 'Não'
-             ELSE 'N/A' END AS opcao_mei,
+        CASE WHEN s.opcao_mei = 'S' THEN 'MEI' ELSE '' END AS mei,
         CASE WHEN est.identificador_matriz_filial = '1' THEN 'Matriz'
              WHEN est.identificador_matriz_filial = '2' THEN 'Filial'
              ELSE 'N/A' END AS matriz_filial,
@@ -147,14 +138,53 @@ _EXPORT_SQL = """
              WHEN LENGTH(TRIM(sa.cpf_socio)) >= 11 THEN '***' || SUBSTR(sa.cpf_socio, 4, 6) || '**'
              ELSE sa.cpf_socio END AS cpf_socio
     FROM export_estab est
-    LEFT JOIN empresas_completas e ON est.cnpj_basico = e.cnpj_basico
+    LEFT JOIN empresas e ON est.cnpj_basico = e.cnpj_basico
     LEFT JOIN simples s ON est.cnpj_basico = s.cnpj_basico
     LEFT JOIN cnaes c ON est.cnae_fiscal_principal = c.codigo_cnae
-    LEFT JOIN naturezas nat ON e.natureza_juridica = nat.codigo_natureza
     LEFT JOIN municipios m ON est.municipio = m.codigo_municipio
     LEFT JOIN export_socios sa ON sa.cnpj_basico = est.cnpj_basico
-    LEFT JOIN qualificacoes q_map ON q_map.codigo_qualificacao = NULLIF(TRIM(sa.qualificacao_socio), '')
+    LEFT JOIN qualificacoes q_map ON q_map.codigo_qualificacao = NULLIF(TRIM(sa.qualificacao_socio), ''){telefone_join}
+    ORDER BY
+        CASE WHEN est.situacao_cadastral = '02' THEN 0 ELSE 1 END,
+        CASE WHEN {telefone_any} THEN 0 ELSE 1 END,
+        CASE WHEN COALESCE(est.correio_eletronico, '') <> '' THEN 0 ELSE 1 END,
+        COALESCE(e.razao_social, '') ASC,
+        est.cnpj_basico ASC,
+        est.cnpj_ordem ASC,
+        est.cnpj_dv ASC
 """
+
+
+def _phone_sql(ddd, number):
+    """Telefone formatado a partir das colunas da própria tabela de estabelecimentos."""
+    return (
+        f"CASE WHEN COALESCE({ddd}, '') != '' AND COALESCE({number}, '') != '' THEN "
+        f"'(' || {ddd} || ') ' || CASE "
+        f"WHEN LENGTH({number}) = 9 THEN SUBSTR({number}, 1, 5) || '-' || SUBSTR({number}, 6, 4) "
+        f"WHEN LENGTH({number}) = 8 THEN SUBSTR({number}, 1, 4) || '-' || SUBSTR({number}, 5, 4) "
+        f"ELSE {number} END ELSE '' END"
+    )
+
+
+def _export_sql(has_phone_view):
+    """SQL final do export. Usa a view de telefones quando existir; senão, as colunas de estabelecimentos."""
+    if has_phone_view:
+        cols = "COALESCE(vt.telefone, '') AS telefone, COALESCE(vt.telefone_2, '') AS telefone_2"
+        join = (
+            f"\n    LEFT JOIN {PHONE_VIEW} vt ON vt.cnpj_basico = est.cnpj_basico "
+            "AND vt.cnpj_ordem = est.cnpj_ordem AND vt.cnpj_dv = est.cnpj_dv"
+        )
+        any_phone = "COALESCE(vt.telefone, '') <> '' OR COALESCE(vt.telefone_2, '') <> ''"
+    else:
+        phone_1 = _phone_sql('est.ddd_1', 'est.telefone_1')
+        phone_2 = _phone_sql('est.ddd_2', 'est.telefone_2')
+        cols = f"{phone_1} AS telefone, {phone_2} AS telefone_2"
+        join = ''
+        any_phone = (
+            "(COALESCE(est.telefone_1, '') <> '' AND COALESCE(est.ddd_1, '') <> '') "
+            "OR (COALESCE(est.telefone_2, '') <> '' AND COALESCE(est.ddd_2, '') <> '')"
+        )
+    return _EXPORT_SQL.format(telefone_cols=cols, telefone_join=join, telefone_any=any_phone)
 
 
 class ExportError(Exception):
@@ -205,6 +235,25 @@ def clean_cnpj_basicos(raw):
     return list(dict.fromkeys(cleaned))[:EXPORT_MAX_ROWS]
 
 
+def cleanup_old_exports(export_dir, ttl_seconds=None):
+    """Remove CSVs (e parciais) de exportações antigas; o arquivo final fica com o usuário."""
+    ttl = EXPORT_FILE_TTL_SECONDS if ttl_seconds is None else ttl_seconds
+    try:
+        entries = list(os.scandir(export_dir))
+    except OSError:
+        return
+    now = time.time()
+    for entry in entries:
+        name = entry.name
+        if not (name.startswith('cnpj_exportacao_') and name.endswith(('.csv', '.part'))):
+            continue
+        try:
+            if entry.is_file() and now - entry.stat().st_mtime > ttl:
+                os.remove(entry.path)
+        except OSError:
+            pass
+
+
 def _reserve_filename(export_dir):
     """Reserva atomicamente um nome de arquivo único para o CSV final."""
     os.makedirs(export_dir, exist_ok=True)
@@ -247,7 +296,7 @@ def _select_establishments(conn, filtros, cnpj_basicos, warm=None):
     rowid_limit = None
     joins = ''
     if need_empresas:
-        joins += ' INNER JOIN empresas_completas e ON e.cnpj_basico = est.cnpj_basico'
+        joins += ' INNER JOIN empresas e ON e.cnpj_basico = est.cnpj_basico'
     if need_simples:
         joins += ' INNER JOIN simples s ON s.cnpj_basico = est.cnpj_basico'
     if cnpj_basicos:
@@ -260,7 +309,7 @@ def _select_establishments(conn, filtros, cnpj_basicos, warm=None):
 
     # Com o cache aquecido por faixas de rowid, a consulta principal usa a mesma faixa (e portanto
     # o mesmo índice/páginas), o que também torna determinística a escolha das linhas.
-    table, bound = 'estabelecimentos_completos', ''
+    table, bound = 'estabelecimentos', ''
     if rowid_limit is not None:
         table, bound = 'estabelecimentos', ' AND est.rowid < ?'
         params = [*params, rowid_limit]
@@ -382,6 +431,7 @@ def _build_socios(conn):
 
 
 def _write_csv(conn, export_dir, total, report):
+    has_phone_view = conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (PHONE_VIEW,)).fetchone() is not None
     filename = _reserve_filename(export_dir)
     final_path = os.path.join(export_dir, filename)
     partial_path = final_path + '.part'
@@ -391,7 +441,7 @@ def _write_csv(conn, export_dir, total, report):
             writer = csv.writer(fh, delimiter=';', quoting=csv.QUOTE_ALL, lineterminator='\n')
             writer.writerow(HEADERS)
             cur = conn.cursor()
-            cur.execute(_EXPORT_SQL)
+            cur.execute(_export_sql(has_phone_view))
             while True:
                 rows = cur.fetchmany(CSV_CHUNK_SIZE)
                 if not rows:
@@ -418,6 +468,7 @@ def run_export(db_path, filtros, timeout=None, progress=None, export_dir=None):
     """
     timeout = timeout or sync_timeout()
     export_dir = export_dir or EXPORT_DIR
+    cleanup_old_exports(export_dir)
     report = progress or (lambda **_: None)
     cnpj_basicos = clean_cnpj_basicos(filtros.get('cnpj_basicos'))
     started = time.time()
